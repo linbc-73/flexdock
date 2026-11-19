@@ -69,6 +69,21 @@ def setup_docking_callbacks(args, run_dir):
     if args.wandb:
         lr_monitor = LearningRateMonitor(logging_interval="epoch")
         callbacks.append(lr_monitor)
+
+    # Optional: snapshot the checkpoint at one specific epoch. Uses
+    # every_n_epochs so that a single snapshot (epoch{N}_model.pt) is kept.
+    save_epoch_ckpt = getattr(args, "save_epoch_ckpt", None)
+    if save_epoch_ckpt is not None:
+        epoch_ckpt = ModelCheckpoint(
+            dirpath=run_dir,
+            filename=f"epoch{save_epoch_ckpt}_model",
+            monitor=None,
+            every_n_epochs=save_epoch_ckpt,
+            save_on_train_epoch_end=True,
+            save_top_k=1,
+        )
+        epoch_ckpt.FILE_EXTENSION = ".pt"
+        callbacks.append(epoch_ckpt)
     return callbacks
 
 
