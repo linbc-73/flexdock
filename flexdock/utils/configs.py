@@ -123,6 +123,10 @@ class SigmaConfig:
     bb_tr_sigma: Optional[float] = None
     bb_rot_sigma: Optional[float] = None
     sidechain_tor_sigma: Optional[float] = None
+    # VE diffusion schedule for the sidechain torsion angles, used when
+    # sidechain_tor_bridge=False (DiffDock-Pocket style sidechain diffusion)
+    sidechain_tor_sigma_min: Optional[float] = None
+    sidechain_tor_sigma_max: Optional[float] = None
 
     @classmethod
     def from_dict(cls, data: dict):
@@ -145,6 +149,9 @@ class TimeConfig:
     bb_tr_bridge_alpha: Optional[float] = None
     bb_rot_bridge_alpha: Optional[float] = None
     sc_tor_bridge_alpha: Optional[float] = None
+    # If True, the sidechain torsion angles follow a VE diffusion process with
+    # time shared with the ligand degrees of freedom
+    sc_tor_diffusion: bool = False
 
     @classmethod
     def from_dict(cls, data: dict):

@@ -920,13 +920,15 @@ class TensorProductScoreModel(torch.nn.Module):
                 sc_tor_pred = self.sc_tor_final_layer(sc_tor_pred).squeeze(1)
 
                 if self.scale_by_sigma and not self.sidechain_tor_bridge:
-                    edge_sigma = sidechain_tor_sigma[
-                        data["atom"].batch[
-                            data["atom", "atom_bond", "atom"].edge_index[
-                                0, data["atom", "atom_bond", "atom"].edge_mask
-                            ]
-                        ]
+                    atom_bond_store = data["atom", "atom_bond", "atom"]
+                    sc_tor_src = atom_bond_store.edge_index[0][
+                        atom_bond_store.edge_mask
                     ]
+                    if self.only_nearby_residues_atomic:
+                        # atoms have been restricted to the nearby ones, remap
+                        # the bond atom indices accordingly
+                        sc_tor_src = data["atom"].atom_new_idx_map[sc_tor_src]
+                    edge_sigma = sidechain_tor_sigma[data["atom"].batch][sc_tor_src]
                     norm = torch.sqrt(
                         torch.tensor(torus.score_norm(edge_sigma.cpu().numpy()))
                         .float()

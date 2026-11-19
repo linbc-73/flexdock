@@ -132,6 +132,29 @@ To train the docking model, run
 
         python train/train_config.py configs/example_config.yaml trainer.devices=1
 
+### Generation paradigms
+
+The codebase supports multiple generation paradigms for the docking score model, selected via the config:
+
+* **Unbalanced flows (default)**: the ligand pose (translation, rotation, torsions) is modelled with
+  diffusion (denoising score matching), while the protein degrees of freedom are modelled with
+  flow matching: the backbone follows a geometric flow (`prot_transform_type: geoflow`) and the
+  sidechain torsion angles follow a bridge process (`sidechain_tor_bridge: true`).
+* **DiffDock-Pocket style diffusion** (`configs/docking/diffusion_pocket.yaml`): all degrees of
+  freedom - the ligand pose and the sidechain torsion angles - are modelled with a
+  variance-exploding diffusion process (denoising score matching on the product manifold
+  R^3 x SO(3) x T^k x T^l), and the backbone is kept fixed. It is enabled by setting
+  `sidechain_tor_bridge: false` (with `flexible_sidechains: true`), which switches the sidechain
+  transform to `SidechainDiffusionProteinTransform` and requires an exponential noise schedule
+  for the sidechain torsions via `sidechain_tor_sigma_min`/`sidechain_tor_sigma_max`.
+  The translation diffusion is pocket-local (`tr_sigma_max: 5`) with the prior centred at the
+  pocket, matching the DiffDock-Pocket setup. Everything else (model, features, graphs, losses,
+  data) is shared with the default paradigm, and the original configs remain unchanged.
+
+To train with the DiffDock-Pocket style paradigm, run
+
+        python train/train_config.py configs/docking/diffusion_pocket.yaml trainer.devices=1
+
 ### Filtering and Relaxation
 
 To train the filtering and relaxation models, use the provided config in `flexdock_models` and run:

@@ -12,7 +12,7 @@ from flexdock.data.conformers.modify import (
 )
 from flexdock.data.feature.helpers import rotate_backbone_torch, to_atom_grid_torch
 from flexdock.geometry.ops import axis_angle_to_matrix
-from flexdock.sampling.docking.diffusion import set_time
+from flexdock.sampling.docking.diffusion import set_time, _cfg_get
 
 
 def randomize_position_inf(
@@ -82,17 +82,40 @@ def randomize_position_inf(
     else:
         if flexible_sidechains and not sidechain_tor_bridge:
             for complex_graph in data_list:
-                sidechain_torsion_updates = np.random.uniform(
-                    low=-np.pi,
-                    high=np.pi,
-                    size=len(complex_graph["flexResidues"].edge_idx),
-                )
-                complex_graph["atom"].pos = modify_sidechains_old(
-                    complex_graph, complex_graph["atom"].pos, sidechain_torsion_updates
-                )
-                # Don't delete the part below.
-                # complex_graph["atom"].orig_aligned_apo_pos = modify_sidechains_old(complex_graph, complex_graph["atom"].orig_aligned_apo_pos, sidechain_torsion_updates)
-                # complex_graph["atom"].pos = complex_graph["atom"].orig_aligned_apo_pos
+                if hasattr(complex_graph, "flexResidues"):
+                    # old pipeline
+                    sidechain_torsion_updates = np.random.uniform(
+                        low=-np.pi,
+                        high=np.pi,
+                        size=len(complex_graph["flexResidues"].edge_idx),
+                    )
+                    complex_graph["atom"].pos = modify_sidechains_old(
+                        complex_graph,
+                        complex_graph["atom"].pos,
+                        sidechain_torsion_updates,
+                    )
+                else:
+                    # new pipeline: initialize sidechain torsions uniformly at
+                    # random (prior of the VE diffusion over sidechain torsions)
+                    atom_store = complex_graph["atom", "atom_bond", "atom"]
+                    sidechain_torsion_updates = np.random.uniform(
+                        low=-np.pi,
+                        high=np.pi,
+                        size=int(atom_store.edge_mask.sum()),
+                    )
+                    complex_graph["atom"].pos = modify_conformer_torsion_angles(
+                        pos=complex_graph["atom"].pos,
+                        edge_index=atom_store.edge_index,
+                        mask_rotate=atom_store.edge_mask,
+                        fragment_index=complex_graph[
+                            "atom_bond", "atom"
+                        ].atom_fragment_index,
+                        torsion_updates=torch.tensor(
+                            sidechain_torsion_updates,
+                            device=atom_store.edge_index.device,
+                        ).float(),
+                        sidechains=True,
+                    )
 
         elif flexible_sidechains and sidechain_tor_bridge:
             for complex_graph in data_list:
@@ -452,9 +475,64 @@ def sampling(
                         )
 
                 else:
-                    raise ValueError(
-                        "We only support sidechain_tor_bridge=True for sidechain updates"
+                    # VE diffusion over the sidechain torsion angles
+                    # (DiffDock-Pocket style, i.e. sidechain_tor_bridge=False)
+                    dt_sidechain_tor = (
+                        sc_tor_schedule[t_idx] - sc_tor_schedule[t_idx + 1]
+                        if t_idx < inference_steps - 1
+                        else sc_tor_schedule[t_idx]
                     )
+
+                    sigma_args = _cfg_get(model_args, "sigma", model_args)
+                    sc_tor_sigma_min = _cfg_get(
+                        sigma_args, "sidechain_tor_sigma_min", None
+                    )
+                    sc_tor_sigma_max = _cfg_get(
+                        sigma_args, "sidechain_tor_sigma_max", None
+                    )
+                    if sc_tor_sigma_min is None or sc_tor_sigma_max is None:
+                        raise ValueError(
+                            "sidechain_tor_sigma_min and sidechain_tor_sigma_max "
+                            "are required in the sigma config for sidechain "
+                            "diffusion (sidechain_tor_bridge=False)"
+                        )
+
+                    sidechain_tor_g = sidechain_tor_sigma * torch.sqrt(
+                        torch.tensor(
+                            2 * np.log(sc_tor_sigma_max / sc_tor_sigma_min),
+                            device=sidechain_tor_score.device,
+                        )
+                    )
+
+                    if ode:
+                        sidechain_tor_perturb = (
+                            0.5
+                            * sidechain_tor_g**2
+                            * dt_sidechain_tor
+                            * sidechain_tor_score
+                        )
+                    else:
+                        if no_random or (
+                            no_final_step_noise and t_idx == inference_steps - 1
+                        ):
+                            sidechain_tor_z = sidechain_tor_score.new_zeros(
+                                sidechain_tor_score.shape
+                            )
+                        else:
+                            sidechain_tor_z = torch.normal(
+                                mean=0,
+                                std=1,
+                                size=sidechain_tor_score.shape,
+                                device=sidechain_tor_score.device,
+                            )
+                        sidechain_tor_perturb = (
+                            sidechain_tor_g**2
+                            * dt_sidechain_tor
+                            * sidechain_tor_score
+                            + sidechain_tor_g
+                            * np.sqrt(dt_sidechain_tor)
+                            * sidechain_tor_z
+                        )
 
                 complex_graph_batch["atom"].pos = modify_conformer_torsion_angles(
                     pos=complex_graph_batch["atom"].pos,

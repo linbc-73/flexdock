@@ -22,6 +22,8 @@ class SigmaConfig:
     bb_tr_sigma: Optional[float] = None
     bb_rot_sigma: Optional[float] = None
     sidechain_tor_sigma: Optional[float] = None
+    sidechain_tor_sigma_min: Optional[float] = None
+    sidechain_tor_sigma_max: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,13 @@ def t_to_sigma_individual(
         return constant_val
 
 
+def _cfg_get(args, key, default=None):
+    """Attribute access that works for dataclasses, DictConfigs and Namespaces."""
+    if hasattr(args, "get"):
+        return args.get(key, default)
+    return getattr(args, key, default)
+
+
 def t_to_sigma(t_dict, args: SigmaConfig):
     t_tr, t_rot, t_tor = t_dict["tr"], t_dict["rot"], t_dict["tor"]
 
@@ -85,17 +94,32 @@ def t_to_sigma(t_dict, args: SigmaConfig):
         t_tor, "exponential", args.tor_sigma_min, args.tor_sigma_max
     )
 
-    if args.sidechain_tor_sigma is not None:
-        t_sc_tor = t_dict["sc_tor"]
+    sc_tor_sigma_min = _cfg_get(args, "sidechain_tor_sigma_min", None)
+    sc_tor_sigma_max = _cfg_get(args, "sidechain_tor_sigma_max", None)
+    if _cfg_get(args, "sidechain_tor_sigma", None) is not None:
+        t_sc_tor = t_dict.get("sc_tor")
         sc_tor_sigma = t_to_sigma_individual(
             t_sc_tor,
             "constant",
             constant_val=args.sidechain_tor_sigma,
         )
+    elif (
+        sc_tor_sigma_min is not None
+        and sc_tor_sigma_max is not None
+        and t_dict.get("sc_tor") is not None
+    ):
+        # VE diffusion over the sidechain torsion angles
+        # (DiffDock-Pocket style, i.e. sidechain_tor_bridge=False)
+        sc_tor_sigma = t_to_sigma_individual(
+            t_dict["sc_tor"],
+            "exponential",
+            sc_tor_sigma_min,
+            sc_tor_sigma_max,
+        )
     else:
         sc_tor_sigma = None
 
-    if args.bb_tr_sigma is not None:
+    if _cfg_get(args, "bb_tr_sigma", None) is not None and t_dict.get("bb_tr") is not None:
         t_bb_tr, t_bb_rot = t_dict["bb_tr"], t_dict["bb_rot"]
         bb_tr_sigma = t_to_sigma_individual(
             t_bb_tr,

@@ -5,6 +5,9 @@ from torch_geometric.transforms import BaseTransform, Compose
 
 from flexdock.data.transforms.docking.molecule import LigandTransform
 from flexdock.data.transforms.docking.pocket import PocketTransform, UnbalancedTransform
+from flexdock.data.transforms.docking.pocket_diffusion import (
+    SidechainDiffusionProteinTransform,
+)
 from flexdock.data.transforms.docking.protein import (
     ProteinTransform,
     NearbyAtomsTransform,
@@ -38,7 +41,7 @@ class DockingTransform(BaseTransform):
         self.include_miscellaneous_atoms = include_miscellaneous_atoms
 
         if time_config.sc_tor_bridge_alpha is None:
-            assert sigma_config.sc_tor_sigma is None
+            assert sigma_config.sidechain_tor_sigma is None
 
         if time_config.bb_rot_bridge_alpha is None:
             assert sigma_config.bb_rot_sigma is None
@@ -57,7 +60,9 @@ class DockingTransform(BaseTransform):
         t_dict["tr"], t_dict["rot"], t_dict["tor"] = t_lig, t_lig, t_lig
         t_dict["t"] = t_lig
 
-        if self.time_config.sc_tor_bridge_alpha is not None:
+        if self.time_config.sc_tor_diffusion:
+            t_sc_tor = t_lig
+        elif self.time_config.sc_tor_bridge_alpha is not None:
             t_sc_tor = bridge_transform_t(
                 t=t_lig, alpha=self.time_config.sc_tor_bridge_alpha
             )
@@ -128,6 +133,12 @@ def construct_transform(cfg, mode="train"):
     transforms.append(nearby_atom_transform)
 
     if mode in ["train", "val"]:
+        # DiffDock-Pocket style sidechain diffusion is enabled when flexible
+        # sidechains are modelled without the sidechain torsion bridge
+        sc_tor_diffusion = bool(cfg.flexible_sidechains) and not bool(
+            cfg.protein.get("sidechain_tor_bridge", True)
+        )
+
         time_config = TimeConfig(
             sampling_alpha=cfg.time_args.sampling_alpha,
             sampling_beta=cfg.time_args.sampling_beta,
@@ -138,8 +149,9 @@ def construct_transform(cfg, mode="train"):
             if cfg.flexible_backbone
             else None,
             sc_tor_bridge_alpha=cfg.time_args.sc_tor_bridge_alpha
-            if cfg.flexible_sidechains
+            if cfg.flexible_sidechains and not sc_tor_diffusion
             else None,
+            sc_tor_diffusion=sc_tor_diffusion,
         )
 
         sigma_config = SigmaConfig(
@@ -152,7 +164,17 @@ def construct_transform(cfg, mode="train"):
             bb_rot_sigma=cfg.sigma_args.bb_rot_sigma if cfg.flexible_backbone else None,
             bb_tr_sigma=cfg.sigma_args.bb_tr_sigma if cfg.flexible_backbone else None,
             sidechain_tor_sigma=cfg.sigma_args.sidechain_tor_sigma
-            if cfg.flexible_sidechains
+            if cfg.flexible_sidechains and not sc_tor_diffusion
+            else None,
+            sidechain_tor_sigma_min=cfg.sigma_args.get(
+                "sidechain_tor_sigma_min", None
+            )
+            if sc_tor_diffusion
+            else None,
+            sidechain_tor_sigma_max=cfg.sigma_args.get(
+                "sidechain_tor_sigma_max", None
+            )
+            if sc_tor_diffusion
             else None,
         )
 
@@ -160,10 +182,13 @@ def construct_transform(cfg, mode="train"):
             no_torsion=cfg.ligand.no_torsion, fast_updates=cfg.fast_updates
         )
 
-        prot_transform = ProteinTransform(
+        prot_transform_cls = (
+            SidechainDiffusionProteinTransform if sc_tor_diffusion else ProteinTransform
+        )
+        prot_transform = prot_transform_cls(
             flexible_backbone=cfg.flexible_backbone,
             flexible_sidechains=cfg.flexible_sidechains,
-            sidechain_tor_bridge=cfg.protein.sidechain_tor_bridge,
+            sidechain_tor_bridge=cfg.protein.get("sidechain_tor_bridge", True),
             use_bb_orientation_feats=cfg.protein.use_bb_orientation_feats,
             bb_prior=construct_bb_prior(cfg.bb_prior),
             fast_updates=cfg.fast_updates,
