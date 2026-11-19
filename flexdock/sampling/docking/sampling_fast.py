@@ -79,51 +79,53 @@ def randomize_position_inf(
                     ],
                     dim=1,
                 )
-    else:
-        if flexible_sidechains and not sidechain_tor_bridge:
-            for complex_graph in data_list:
-                if hasattr(complex_graph, "flexResidues"):
-                    # old pipeline
-                    sidechain_torsion_updates = np.random.uniform(
-                        low=-np.pi,
-                        high=np.pi,
-                        size=len(complex_graph["flexResidues"].edge_idx),
-                    )
-                    complex_graph["atom"].pos = modify_sidechains_old(
-                        complex_graph,
-                        complex_graph["atom"].pos,
-                        sidechain_torsion_updates,
-                    )
-                else:
-                    # new pipeline: initialize sidechain torsions uniformly at
-                    # random (prior of the VE diffusion over sidechain torsions)
-                    atom_store = complex_graph["atom", "atom_bond", "atom"]
-                    sidechain_torsion_updates = np.random.uniform(
-                        low=-np.pi,
-                        high=np.pi,
-                        size=int(atom_store.edge_mask.sum()),
-                    )
-                    complex_graph["atom"].pos = modify_conformer_torsion_angles(
-                        pos=complex_graph["atom"].pos,
-                        edge_index=atom_store.edge_index,
-                        mask_rotate=atom_store.edge_mask,
-                        fragment_index=complex_graph[
-                            "atom_bond", "atom"
-                        ].atom_fragment_index,
-                        torsion_updates=torch.tensor(
-                            sidechain_torsion_updates,
-                            device=atom_store.edge_index.device,
-                        ).float(),
-                        sidechains=True,
-                    )
+    elif flexible_sidechains and sidechain_tor_bridge:
+        for complex_graph in data_list:
+            sidechain_torsion_updates = np.concatenate(
+                complex_graph.sc_conformer_match_rotations[0]
+            )
+            complex_graph["atom"].pos = modify_sidechains_old(
+                complex_graph, complex_graph["atom"].pos, -sidechain_torsion_updates
+            )
 
-        elif flexible_sidechains and sidechain_tor_bridge:
-            for complex_graph in data_list:
-                sidechain_torsion_updates = np.concatenate(
-                    complex_graph.sc_conformer_match_rotations[0]
+    if flexible_sidechains and not sidechain_tor_bridge:
+        # Uniformly random sidechain torsions, independently of whether the
+        # backbone was reset to the apo structure above (flexible_backbone).
+        # This is the prior of the VE diffusion over sidechain torsions.
+        for complex_graph in data_list:
+            if hasattr(complex_graph, "flexResidues"):
+                # old pipeline
+                sidechain_torsion_updates = np.random.uniform(
+                    low=-np.pi,
+                    high=np.pi,
+                    size=len(complex_graph["flexResidues"].edge_idx),
                 )
                 complex_graph["atom"].pos = modify_sidechains_old(
-                    complex_graph, complex_graph["atom"].pos, -sidechain_torsion_updates
+                    complex_graph,
+                    complex_graph["atom"].pos,
+                    sidechain_torsion_updates,
+                )
+            else:
+                # new pipeline: initialize sidechain torsions uniformly at
+                # random (prior of the VE diffusion over sidechain torsions)
+                atom_store = complex_graph["atom", "atom_bond", "atom"]
+                sidechain_torsion_updates = np.random.uniform(
+                    low=-np.pi,
+                    high=np.pi,
+                    size=int(atom_store.edge_mask.sum()),
+                )
+                complex_graph["atom"].pos = modify_conformer_torsion_angles(
+                    pos=complex_graph["atom"].pos,
+                    edge_index=atom_store.edge_index,
+                    mask_rotate=atom_store.edge_mask,
+                    fragment_index=complex_graph[
+                        "atom_bond", "atom"
+                    ].atom_fragment_index,
+                    torsion_updates=torch.tensor(
+                        sidechain_torsion_updates,
+                        device=atom_store.edge_index.device,
+                    ).float(),
+                    sidechains=True,
                 )
 
     for complex_graph in data_list:

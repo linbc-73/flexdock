@@ -191,6 +191,10 @@ def config_from_args(args: argparse.Namespace) -> DictConfig:
         "bb_tr_sigma": args.bb_tr_sigma,
         "bb_rot_sigma": args.bb_rot_sigma,
         "sidechain_tor_sigma": args.sidechain_tor_sigma,
+        # VE diffusion schedule for the sidechain torsion angles, used when
+        # sidechain_tor_bridge=False (DiffDock-Pocket style sidechain diffusion)
+        "sidechain_tor_sigma_min": getattr(args, "sidechain_tor_sigma_min", None),
+        "sidechain_tor_sigma_max": getattr(args, "sidechain_tor_sigma_max", None),
     }
 
     transforms_config = {

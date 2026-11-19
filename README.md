@@ -150,10 +150,20 @@ The codebase supports multiple generation paradigms for the docking score model,
   The translation diffusion is pocket-local (`tr_sigma_max: 5`) with the prior centred at the
   pocket, matching the DiffDock-Pocket setup. Everything else (model, features, graphs, losses,
   data) is shared with the default paradigm, and the original configs remain unchanged.
+* **Diffusion bridge** (`configs/docking/diffusion_bridge.yaml`): a hybrid of the two paradigms
+  for comparing the effect of the generation process on training. The sidechain torsion angles
+  are modelled with the same VE diffusion as in the DiffDock-Pocket style paradigm
+  (`sidechain_tor_bridge: false`), while the backbone is modelled with the FlexDock geometric
+  flow bridge exactly as in the default paradigm (`flexible_backbone: true`). Everything else
+  (model, features, graphs, loss weights, data) is shared with the other paradigms.
 
 To train with the DiffDock-Pocket style paradigm, run
 
         python train/train_config.py configs/docking/diffusion_pocket.yaml trainer.devices=1
+
+and with the diffusion-bridge paradigm, run
+
+        python train/train_config.py configs/docking/diffusion_bridge.yaml trainer.devices=1
 
 ### Filtering and Relaxation
 

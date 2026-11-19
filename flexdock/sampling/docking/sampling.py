@@ -237,29 +237,30 @@ def randomize_position_inf(
                     ],
                     dim=1,
                 )
-    else:
-        if flexible_sidechains and not sidechain_tor_bridge:
-            for complex_graph in data_list:
-                sidechain_torsion_updates = np.random.uniform(
-                    low=-np.pi,
-                    high=np.pi,
-                    size=len(complex_graph["flexResidues"].edge_idx),
-                )
-                complex_graph["atom"].pos = modify_sidechains_old(
-                    complex_graph, complex_graph["atom"].pos, sidechain_torsion_updates
-                )
-                # Don't delete the part below.
-                # complex_graph["atom"].orig_aligned_apo_pos = modify_sidechains_old(complex_graph, complex_graph["atom"].orig_aligned_apo_pos, sidechain_torsion_updates)
-                # complex_graph["atom"].pos = complex_graph["atom"].orig_aligned_apo_pos
+    elif flexible_sidechains and sidechain_tor_bridge:
+        for complex_graph in data_list:
+            sidechain_torsion_updates = np.concatenate(
+                complex_graph.sc_conformer_match_rotations[0]
+            )
+            complex_graph["atom"].pos = modify_sidechains_old(
+                complex_graph, complex_graph["atom"].pos, -sidechain_torsion_updates
+            )
 
-        elif flexible_sidechains and sidechain_tor_bridge:
-            for complex_graph in data_list:
-                sidechain_torsion_updates = np.concatenate(
-                    complex_graph.sc_conformer_match_rotations[0]
-                )
-                complex_graph["atom"].pos = modify_sidechains_old(
-                    complex_graph, complex_graph["atom"].pos, -sidechain_torsion_updates
-                )
+    if flexible_sidechains and not sidechain_tor_bridge:
+        # Uniformly random sidechain torsions, independently of whether the
+        # backbone was reset to the apo structure above (flexible_backbone).
+        for complex_graph in data_list:
+            sidechain_torsion_updates = np.random.uniform(
+                low=-np.pi,
+                high=np.pi,
+                size=len(complex_graph["flexResidues"].edge_idx),
+            )
+            complex_graph["atom"].pos = modify_sidechains_old(
+                complex_graph, complex_graph["atom"].pos, sidechain_torsion_updates
+            )
+            # Don't delete the part below.
+            # complex_graph["atom"].orig_aligned_apo_pos = modify_sidechains_old(complex_graph, complex_graph["atom"].orig_aligned_apo_pos, sidechain_torsion_updates)
+            # complex_graph["atom"].pos = complex_graph["atom"].orig_aligned_apo_pos
 
     for complex_graph in data_list:
         # set the center of the molecule to the center of the pocket atoms
