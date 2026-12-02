@@ -105,6 +105,12 @@ def parse_args():
         "--inference_steps", type=int, default=20, help="Number of inference steps"
     )
     parser.add_argument(
+        "--skip_existing",
+        action="store_true",
+        default=False,
+        help="Skip docking inference for complexes whose output already exists",
+    )
+    parser.add_argument(
         "--inf_sched_alpha",
         type=float,
         default=1,

@@ -120,6 +120,14 @@ class InferenceModule(LightningModule):
             return outputs
 
         else:
+            output_dir = Path(self.cfg.output_dir)
+            docking_outputs_path: Path = output_dir / name / "docking_predictions.pkl"
+            if getattr(self.cfg, "skip_existing", False) and docking_outputs_path.exists():
+                logging.info(
+                    f"Skipping complex {name} because docking outputs already exist"
+                )
+                return None
+
             docking_outputs = self.run_docking(batch=batch, batch_idx=batch_idx)
             if docking_outputs is None:
                 return None
