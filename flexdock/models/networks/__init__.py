@@ -113,6 +113,9 @@ def get_model(
             "sidechain_tor_bridge": args.sidechain_tor_bridge,
             "use_bb_orientation_feats": args.use_bb_orientation_feats,
             "only_nearby_residues_atomic": args.only_nearby_residues_atomic,
+            "ligand_coordinate_regression": getattr(
+                args, "ligand_coordinate_regression", False
+            ),
             "activation_func": args.activation_func,
             "norm_affine": args.norm_affine,
             "clamped_norm_min": args.clamped_norm_min,

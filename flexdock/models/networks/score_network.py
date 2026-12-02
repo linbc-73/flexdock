@@ -19,6 +19,7 @@ from flexdock.data.constants import (
 from flexdock.geometry.manifolds import so3, torus
 from flexdock.models.layers.tensor_product import TensorProductConvLayer, get_irrep_seq
 from flexdock.models.networks.encoders import AtomEncoder, GaussianSmearing
+from flexdock.models.networks.coord_regression import LigandCoordinateRegressionHead
 from flexdock.models.tensor_ops import clamped_norm
 
 
@@ -69,6 +70,7 @@ class TensorProductScoreModel(torch.nn.Module):
         sidechain_tor_bridge: bool = False,
         use_bb_orientation_feats: bool = False,
         only_nearby_residues_atomic: bool = False,
+        ligand_coordinate_regression: bool = False,
         new_confidence_version: bool = False,
         atom_lig_confidence: bool = False,
         activation_func: str = "ReLU",
@@ -391,6 +393,19 @@ class TensorProductScoreModel(torch.nn.Module):
                     self.activation,
                     nn.Linear(ns, 1),
                 )
+
+            if ligand_coordinate_regression:
+                # Pluggable per-atom coordinate-regression head (built only on
+                # demand; adds outputs["lig_coord_pred"] in forward)
+                self.lig_coord_reg_head = LigandCoordinateRegressionHead(
+                    in_irreps=self.conv_layers[-1].out_irreps,
+                    ns=ns,
+                    sigma_embed_dim=sigma_embed_dim,
+                    dropout=dropout,
+                    activation=self.activation,
+                )
+            else:
+                self.lig_coord_reg_head = None
         rank_zero_info(f"Unused arguments: {kwargs}")
 
     def forward(self, data, fast_updates: bool = False):
@@ -970,6 +985,16 @@ class TensorProductScoreModel(torch.nn.Module):
         else:
             bb_tr_pred = bb_rot_pred = torch.empty(0, device=tr_pred.device)
 
+        if self.lig_coord_reg_head is not None:
+            # per-ligand-atom displacement towards the bound pose
+            lig_coord_pred = self.lig_coord_reg_head(
+                lig_node_attr,
+                data.graph_sigma_emb,
+                data["ligand"].batch,
+            )
+        else:
+            lig_coord_pred = None
+
         outputs = {
             "tr_pred": tr_pred,
             "rot_pred": rot_pred,
@@ -978,6 +1003,8 @@ class TensorProductScoreModel(torch.nn.Module):
             "bb_rot_pred": bb_rot_pred,
             "sc_tor_pred": sc_tor_pred,
         }
+        if lig_coord_pred is not None:
+            outputs["lig_coord_pred"] = lig_coord_pred
         return outputs
 
     def get_edge_weight(self, edge_vec, max_norm):

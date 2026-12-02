@@ -145,6 +145,20 @@ class InferenceModule(LightningModule):
 
         start_time = time.time()
         N = self.cfg.samples_per_complex
+
+        # Regression-trained docking models perform a single-step pose update
+        # instead of iterative score/drift sampling.
+        if getattr(self.docking_module, "regression_mode", False):
+            predictions_list = self.docking_module.run_regression_inference(
+                batch, batch_idx
+            )
+            confidences = None
+            docking_outputs = self.prepare_docking_outputs(
+                batch=batch, predictions_list=predictions_list, confidences=None
+            )
+            docking_outputs["run_time"] = time.time() - start_time
+            return docking_outputs
+
         data_list = [copy.deepcopy(batch.to("cpu")) for _ in range(N)]
 
         if self.filtering_module is not None:

@@ -41,6 +41,9 @@ class SidechainDiffusionProteinTransform(ProteinTransform):
             loc=0.0, scale=sc_tor_sigma, size=num_rotatable_bonds
         )
 
+        data.sidechain_tor_reg_target = (
+            torch.from_numpy(-torsion_updates).float()
+        )
         data.sidechain_tor_score = (
             torch.from_numpy(torus.score(torsion_updates, sc_tor_sigma)).float()
         )

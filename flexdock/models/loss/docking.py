@@ -12,6 +12,13 @@ class FlexDockLoss(nn.Module):
         self.t_to_sigma = t_to_sigma
         self._prepare_loss_weights()
 
+    @staticmethod
+    def _cfg_get(args, key, default=None):
+        """Attribute access that works for dataclasses, DictConfigs and Namespaces."""
+        if hasattr(args, "get"):
+            return args.get(key, default)
+        return getattr(args, key, default)
+
     def _prepare_loss_weights(self):
         self.loss_weights = {
             "tr_loss": self.args.tr_weight,
@@ -20,7 +27,12 @@ class FlexDockLoss(nn.Module):
             "bb_tr_loss": self.args.bb_tr_weight,
             "bb_rot_loss": self.args.bb_rot_weight,
             "sc_tor_loss": self.args.sc_tor_weight,
+            # Pluggable coordinate-regression objective (0.0 disables it)
+            "coord_reg_loss": self._cfg_get(self.args, "coord_reg_weight", 0.0) or 0.0,
         }
+
+    def _is_regression(self):
+        return self._cfg_get(self.args, "lig_transform_type", None) == "regression"
 
     def forward(self, outputs, batch, apply_mean: bool = False):
         loss_dict = {}
@@ -55,10 +67,18 @@ class FlexDockLoss(nn.Module):
             outputs, batch, t_dict, sigma_dict, apply_mean=apply_mean
         )
 
+        # Pluggable coordinate-regression objective on the ligand pose
+        coord_losses = self.compute_coordinate_regression_loss(
+            outputs, batch, apply_mean=apply_mean
+        )
+
         for loss_name, value in ligand_losses.items():
             loss_dict[loss_name] = value.detach().clone()
 
         for loss_name, value in protein_losses.items():
+            loss_dict[loss_name] = value.detach().clone()
+
+        for loss_name, value in coord_losses.items():
             loss_dict[loss_name] = value.detach().clone()
 
         loss = 0.0
@@ -70,6 +90,9 @@ class FlexDockLoss(nn.Module):
         for loss_name, value in protein_losses.items():
             if "base_loss" in loss_name:
                 continue
+            loss = loss + self.loss_weights[loss_name] * value
+
+        for loss_name, value in coord_losses.items():
             loss = loss + self.loss_weights[loss_name] * value
 
         loss_dict["loss"] = loss.detach().clone()
@@ -239,6 +262,114 @@ class FlexDockLoss(nn.Module):
 
             ligand_losses["tor_base_loss"] = tor_base_loss
 
+        elif self.args.lig_transform_type == "regression":
+            # Direct regression of the ligand degrees of freedom: the network
+            # predicts the update that moves the noised pose back to the bound
+            # pose. Requires the model to output unscaled predictions
+            # (model.scale_by_sigma=False).
+            tr_target = batch.tr_reg_target
+            tr_loss = (tr_pred - tr_target) ** 2
+            tr_base_loss = (tr_target**2).detach()
+
+            if hasattr(batch, "loss_weight"):
+                tr_loss = tr_loss * batch.loss_weight.unsqueeze(-1)
+                tr_base_loss = tr_base_loss * batch.loss_weight.unsqueeze(-1)
+
+                tr_loss = tr_loss.sum() / (
+                    tr_target.size(1) * batch.loss_weight.sum() + 0.0001
+                )
+                tr_base_loss = tr_base_loss.sum() / (
+                    tr_target.size(1) * batch.loss_weight.sum() + 0.0001
+                )
+            else:
+                tr_loss = tr_loss.mean(dim=mean_dims)
+                tr_base_loss = tr_base_loss.mean(dim=mean_dims)
+
+            rot_target = batch.rot_reg_target
+            rot_loss = (rot_pred - rot_target) ** 2
+            rot_base_loss = (rot_target**2).detach()
+
+            if hasattr(batch, "loss_weight"):
+                rot_loss = rot_loss * batch.loss_weight.unsqueeze(-1)
+                rot_base_loss = rot_base_loss * batch.loss_weight.unsqueeze(-1)
+
+                rot_loss = rot_loss.sum() / (
+                    rot_target.size(1) * batch.loss_weight.sum() + 0.0001
+                )
+                rot_base_loss = rot_base_loss.sum() / (
+                    rot_target.size(1) * batch.loss_weight.sum() + 0.0001
+                )
+            else:
+                rot_loss = rot_loss.mean(dim=mean_dims)
+                rot_base_loss = rot_base_loss.mean(dim=mean_dims)
+
+            ligand_losses["tr_base_loss"] = tr_base_loss
+            ligand_losses["rot_base_loss"] = rot_base_loss
+
+            if not self.args.no_torsion:
+                tor_target = batch.tor_reg_target
+                tor_loss = (tor_pred - tor_target) ** 2
+                tor_base_loss = (tor_target**2).detach()
+
+                index = batch["ligand"].batch[
+                    batch["ligand", "lig_bond", "ligand"].edge_index[0][
+                        batch["ligand"].edge_mask
+                    ]
+                ]
+
+                if apply_mean:
+                    if hasattr(batch, "loss_weight"):
+                        loss_weight_tor = batch.loss_weight[index]
+                        tor_loss = tor_loss * loss_weight_tor
+                        tor_base_loss = tor_base_loss * loss_weight_tor
+
+                        tor_loss = tor_loss.sum() / (loss_weight_tor.sum() + 0.0001)
+                        tor_base_loss = tor_base_loss.sum() / (
+                            loss_weight_tor.sum() + 0.0001
+                        )
+                    else:
+                        tor_loss = tor_loss.mean() * rot_loss.new_ones(
+                            1, dtype=torch.float
+                        )
+                        tor_base_loss = tor_base_loss.mean() * rot_loss.new_ones(
+                            1, dtype=torch.float
+                        )
+                else:
+                    num_graphs = batch.num_graphs
+                    t_l, t_b_l, c = (
+                        rot_loss.new_zeros(num_graphs),
+                        rot_loss.new_zeros(num_graphs),
+                        rot_loss.new_zeros(num_graphs),
+                    )
+
+                    if hasattr(batch, "loss_weight"):
+                        loss_weight_tor = batch.loss_weight[index]
+                        c.index_add_(
+                            0,
+                            index,
+                            rot_loss.new_ones(tor_loss.shape) * loss_weight_tor,
+                        )
+                    else:
+                        c.index_add_(0, index, rot_loss.new_ones(tor_loss.shape))
+
+                    t_l.index_add_(0, index, tor_loss)
+                    t_b_l.index_add_(0, index, tor_base_loss)
+                    c = c + 0.0001
+
+                    if hasattr(batch, "loss_weight"):
+                        t_l = t_l * batch.loss_weight
+                        t_b_l = t_b_l * batch.loss_weight
+                    tor_loss, tor_base_loss = t_l / c, t_b_l / c
+            else:
+                if apply_mean:
+                    tor_loss = rot_loss.new_zeros(1, dtype=torch.float)
+                    tor_base_loss = rot_loss.new_zeros(1, dtype=torch.float)
+                else:
+                    tor_loss = rot_loss.new_zeros(len(rot_loss), dtype=torch.float)
+                    tor_base_loss = rot_loss.new_zeros(len(rot_loss), dtype=torch.float)
+
+            ligand_losses["tor_base_loss"] = tor_base_loss
+
         ligand_losses["tr_loss"] = tr_loss
         ligand_losses["rot_loss"] = rot_loss
         ligand_losses["tor_loss"] = tor_loss
@@ -250,19 +381,32 @@ class FlexDockLoss(nn.Module):
     ):
         protein_losses = {}
         sc_tor_pred = outputs["sc_tor_pred"]
+        is_regression = self._is_regression()
 
         if self.args.flexible_sidechains:
             sc_edge_tor_sigma = torch.from_numpy(
                 np.concatenate(batch.sidechain_tor_sigma_edge)
             )
-            sc_tor_score = batch.sidechain_tor_score
+            # Both the bridge and the VE-diffusion transform store the plain
+            # remaining-angle updates under *reg_target; the (sigma-scaled or
+            # drift-normalized) training targets under the score attributes.
+            sc_tor_target = (
+                batch.sidechain_tor_reg_target
+                if is_regression
+                else batch.sidechain_tor_score
+            )
 
             sc_tor_score_norm2 = torch.tensor(
                 torus.score_norm(sc_edge_tor_sigma.cpu().numpy()),
                 device=sc_tor_pred.device,
             ).float()
-            sc_tor_loss = (sc_tor_pred - sc_tor_score) ** 2 / sc_tor_score_norm2
-            sc_tor_base_loss = ((sc_tor_score**2 / sc_tor_score_norm2)).detach()
+            if is_regression:
+                # Plain MSE on the remaining-angle updates
+                sc_tor_loss = (sc_tor_pred - sc_tor_target) ** 2
+                sc_tor_base_loss = (sc_tor_target**2).detach()
+            else:
+                sc_tor_loss = (sc_tor_pred - sc_tor_target) ** 2 / sc_tor_score_norm2
+                sc_tor_base_loss = (sc_tor_target**2 / sc_tor_score_norm2).detach()
 
             if getattr(self.args, "use_new_pipeline", False):
                 bonds = batch["atom", "atom_bond", "atom"].edge_index[
@@ -346,23 +490,29 @@ class FlexDockLoss(nn.Module):
 
         if self.args.flexible_backbone:
             bb_tr_pred, bb_rot_pred = outputs["bb_tr_pred"], outputs["bb_rot_pred"]
-            bb_tr_drift = batch.bb_tr_drift
-            bb_rot_drift = batch.bb_rot_drift
+            # Drift targets (flow matching) or plain remaining updates
+            # (regression); both stored by ProteinTransform.apply_backbone_transform
+            bb_tr_target = (
+                batch.bb_tr_reg_target if is_regression else batch.bb_tr_drift
+            )
+            bb_rot_target = (
+                batch.bb_rot_reg_target if is_regression else batch.bb_rot_drift
+            )
 
             bb_tr_bridge_norm, bb_rot_bridge_norm = 1, 1
 
-            if len(bb_tr_pred.shape) == len(bb_tr_drift.shape) + 1:
+            if len(bb_tr_pred.shape) == len(bb_tr_target.shape) + 1:
                 bb_tr_pred = torch.transpose(bb_tr_pred, 0, 1)
                 bb_rot_pred = torch.transpose(bb_rot_pred, 0, 1)
 
-            bb_tr_loss = ((bb_tr_pred - bb_tr_drift) ** 2).sum(
+            bb_tr_loss = ((bb_tr_pred - bb_tr_target) ** 2).sum(
                 -1
             ).float() * bb_tr_bridge_norm
-            bb_tr_base_loss = (bb_tr_drift**2).sum(-1).float() * bb_tr_bridge_norm
-            bb_rot_loss = ((bb_rot_pred - bb_rot_drift) ** 2).sum(
+            bb_tr_base_loss = (bb_tr_target**2).sum(-1).float() * bb_tr_bridge_norm
+            bb_rot_loss = ((bb_rot_pred - bb_rot_target) ** 2).sum(
                 -1
             ).float() * bb_rot_bridge_norm
-            bb_rot_base_loss = (bb_rot_drift**2).sum(-1).float() * bb_rot_bridge_norm
+            bb_rot_base_loss = (bb_rot_target**2).sum(-1).float() * bb_rot_bridge_norm
 
             if len(bb_tr_loss.shape) == len(bb_tr_base_loss.shape) + 1:
                 bb_tr_loss = bb_tr_loss.mean(0)
@@ -471,3 +621,87 @@ class FlexDockLoss(nn.Module):
         protein_losses["sc_tor_loss"] = sc_tor_loss
 
         return protein_losses
+
+    def compute_coordinate_regression_loss(
+        self, outputs, batch, apply_mean: bool = False
+    ):
+        """Pluggable coordinate-regression objective on the ligand pose.
+
+        Active only when the model carries a coordinate-regression head
+        (outputs["lig_coord_pred"], per-ligand-atom displacement vectors) and
+        `coord_reg_weight > 0`. The target is the displacement from the
+        current (noised) ligand position to the bound pose, expressed in the
+        centered frame the model operates on.
+        """
+        if "lig_coord_pred" not in outputs:
+            return {}
+        if not self.loss_weights.get("coord_reg_loss", 0.0) > 0:
+            return {}
+
+        pred = outputs["lig_coord_pred"]
+
+        orig_pos = batch["ligand"].orig_pos
+        if isinstance(orig_pos, list):
+            # ligand sizes differ across graphs -> collated as a list
+            orig_pos = torch.cat(
+                [
+                    torch.as_tensor(p, device=pred.device, dtype=torch.float)
+                    for p in orig_pos
+                ],
+                dim=0,
+            )
+        else:
+            orig_pos = torch.as_tensor(
+                orig_pos, device=pred.device, dtype=torch.float
+            )
+
+        orig_center = batch.original_center
+        if isinstance(orig_center, list):
+            orig_center = orig_center[0]
+        orig_center = torch.as_tensor(
+            orig_center, device=pred.device, dtype=torch.float
+        )
+
+        index = batch["ligand"].batch
+        if orig_center.ndim == 1:
+            orig_center = orig_center.unsqueeze(0)
+        if orig_center.ndim == 2:
+            if orig_center.shape[0] == batch.num_graphs:
+                # one center per graph -> per-atom center
+                orig_center = orig_center[index]
+            elif orig_center.shape[0] != 1:
+                raise ValueError(
+                    f"Unexpected original_center shape {orig_center.shape}"
+                )
+        elif orig_center.ndim == 3 and 1 in orig_center.shape[:2]:
+            orig_center = orig_center.reshape(1, 3)
+        else:
+            raise ValueError(f"Unexpected original_center shape {orig_center.shape}")
+
+        target = (orig_pos - orig_center) - batch["ligand"].pos
+        coord_reg_loss = ((pred - target) ** 2).sum(-1)
+
+        if hasattr(batch, "loss_weight"):
+            loss_weight_coord = batch.loss_weight[index]
+            coord_reg_loss = coord_reg_loss * loss_weight_coord
+
+        if apply_mean:
+            if hasattr(batch, "loss_weight"):
+                coord_reg_loss = coord_reg_loss.sum() / (
+                    loss_weight_coord.sum() + 0.0001
+                )
+            else:
+                coord_reg_loss = coord_reg_loss.mean() * pred.new_ones(
+                    1, dtype=torch.float
+                )
+        else:
+            num_graphs = batch.num_graphs
+            t_l, c = pred.new_zeros(num_graphs), pred.new_zeros(num_graphs)
+            c.index_add_(0, index, pred.new_ones(coord_reg_loss.shape))
+            c = c + 0.0001
+            t_l.index_add_(0, index, coord_reg_loss)
+            if hasattr(batch, "loss_weight"):
+                t_l = t_l * batch.loss_weight
+            coord_reg_loss = t_l / c
+
+        return {"coord_reg_loss": coord_reg_loss}

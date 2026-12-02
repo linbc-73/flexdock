@@ -6,12 +6,16 @@ import contextlib
 
 import numpy as np
 import lightning.pytorch as pl
-from lightning.pytorch.utilities import rank_zero_info
+from lightning.pytorch.utilities import rank_zero_info, rank_zero_warn
 import torch
 import timeit
 import logging
 
+from torch_geometric.data import Batch
+from torch_geometric.loader import DataLoader
+
 from flexdock.data.conformers.protein import scRMSD
+from flexdock.data.conformers.modify import modify_conformer_fast_batch
 
 # from flexdock.data.transforms.docking.bb_priors import construct_bb_prior
 from flexdock.geometry.ops import rigid_transform_kabsch_numpy
@@ -22,7 +26,10 @@ from flexdock.models.optim.lr_schedulers import AlphaFoldLRScheduler
 from flexdock.models.optim.ema import ExponentialMovingAverage
 from flexdock.metrics.docking import pli_lddt_score, CustomMeanMetric
 
-from flexdock.sampling.docking.diffusion import t_to_sigma as t_to_sigma_compl
+from flexdock.sampling.docking.diffusion import (
+    t_to_sigma as t_to_sigma_compl,
+    set_time,
+)
 from flexdock.sampling.docking import sampling, sampling_fast
 
 
@@ -51,6 +58,24 @@ class FlexDockModule(pl.LightningModule):
         # self.bb_prior = construct_bb_prior(args)
         self.bb_prior = None
         self.ema = None
+
+        # Regression-based training paradigm: the network directly regresses
+        # the pose updates instead of score/drift matching. Selected purely
+        # via loss.lig_transform_type == "regression"; all other paradigms
+        # (flow matching, diffusion, diffusion bridge) are untouched.
+        self.regression_mode = (
+            loss_cfg is not None
+            and self.loss._cfg_get(loss_cfg, "lig_transform_type", None)
+            == "regression"
+        )
+        if self.regression_mode and getattr(model_cfg, "scale_by_sigma", False):
+            rank_zero_warn(
+                "lig_transform_type='regression' expects unscaled network "
+                "outputs, but model.scale_by_sigma=true. Set "
+                "model.scale_by_sigma=false so the regression targets are "
+                "on the same scale as the predictions."
+            )
+
         self.setup_metrics()
 
     def setup_metrics(self):
@@ -183,6 +208,9 @@ class FlexDockModule(pl.LightningModule):
 
     @torch.no_grad()
     def run_inference(self, batch, batch_idx):
+        if self.regression_mode:
+            return self.run_regression_inference(batch, batch_idx)
+
         schedules = sampling.get_schedules(
             inference_steps=self.sampler_cfg.inference_steps,
             bb_tr_bridge_alpha=self.sampler_cfg.bb_tr_bridge_alpha,
@@ -260,6 +288,85 @@ class FlexDockModule(pl.LightningModule):
                 pass
 
         return predictions_list
+
+    @torch.no_grad()
+    def run_regression_inference(self, batch, batch_idx):
+        """One-shot inference for regression-trained docking models.
+
+        Randomizes the ligand pose exactly like the generative sampler, then
+        applies the predicted degrees of freedom (or the per-atom
+        displacements of the coordinate-regression head) in a single step and
+        returns the posed complex for the usual metric computation.
+        Conditioning uses the noisiest schedule entry (index 0), matching the
+        fully randomized initial state.
+        """
+        schedules = sampling.get_schedules(
+            inference_steps=self.sampler_cfg.inference_steps,
+            bb_tr_bridge_alpha=self.sampler_cfg.bb_tr_bridge_alpha,
+            bb_rot_bridge_alpha=self.sampler_cfg.bb_rot_bridge_alpha,
+            sidechain_tor_bridge=self.sampler_cfg.sidechain_tor_bridge,
+            sc_tor_bridge_alpha=self.sampler_cfg.sc_tor_bridge_alpha,
+            inf_sched_alpha=1,
+            inf_sched_beta=1,
+            sigma_schedule="expbeta",
+        )
+        data_list = [copy.deepcopy(batch.to("cpu"))]
+
+        sampling_fast.randomize_position_inf(
+            data_list=data_list,
+            no_torsion=self.sampler_cfg.no_torsion,
+            no_random=False,
+            tr_sigma_max=self.sigma_cfg.tr_sigma_max,
+            flexible_sidechains=self.model_cfg.flexible_sidechains,
+            flexible_backbone=self.model_cfg.flexible_backbone,
+            sidechain_tor_bridge=self.model_cfg.sidechain_tor_bridge,
+            use_bb_orientation_feats=self.model_cfg.use_bb_orientation_feats,
+            prior=self.bb_prior,
+        )
+
+        loader = DataLoader(data_list, batch_size=1, shuffle=False)
+        complex_graph_batch = next(iter(loader)).to(self.device)
+        b = complex_graph_batch.num_graphs
+
+        set_time(
+            complex_graph_batch,
+            schedules["t"][0] if schedules["t"] is not None else None,
+            schedules["tr"][0],
+            schedules["rot"][0],
+            schedules["tor"][0],
+            schedules["sc_tor"][0],
+            schedules["bb_tr"][0],
+            schedules["bb_rot"][0],
+            b,
+            all_atoms=self.model_cfg.all_atoms,
+            device=self.device,
+        )
+
+        # This is needed for bf16-mixed, since torch.linalg.svd is not supported in bf16
+        device_type = "cuda" if torch.cuda.is_available() else "cpu"
+        with torch.autocast(device_type=device_type, enabled=False):
+            # forward on a clone: with only_nearby_residues_atomic the model
+            # mutates/filters the atom store in-place, which would corrupt the
+            # batch bookkeeping of the graph we return (the sampler clones too)
+            outputs = self.model(complex_graph_batch.clone(), fast_updates=True)
+
+        if "lig_coord_pred" in outputs:
+            # coordinate-regression head: direct per-atom update
+            complex_graph_batch["ligand"].pos = (
+                complex_graph_batch["ligand"].pos + outputs["lig_coord_pred"]
+            )
+        else:
+            # regress the rigid-body/torsion degrees of freedom
+            complex_graph_batch = modify_conformer_fast_batch(
+                data=complex_graph_batch,
+                tr_update=outputs["tr_pred"],
+                rot_update=outputs["rot_pred"],
+                torsion_updates=(
+                    None if self.model_cfg.no_torsion else outputs["tor_pred"]
+                ),
+            )
+
+        return Batch.to_data_list(complex_graph_batch)
 
     def _compute_inference_metrics(self, batch, predictions, batch_idx=None):
         if predictions is None:

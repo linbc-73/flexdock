@@ -56,4 +56,18 @@ class LigandTransform:
             else np.ones(data["ligand"].edge_mask.sum()) * tor_sigma
         )
 
+        # Regression targets: the update that moves the noised pose back to the
+        # bound pose (exact inverses of the noise applied above, in the same
+        # convention the sampler consumes predictions). Only used by the
+        # regression loss branch (lig_transform_type == "regression").
+        data.tr_reg_target = -tr_update
+        data.rot_reg_target = (
+            torch.from_numpy(-rot_update).float().unsqueeze(0)
+        )
+        data.tor_reg_target = (
+            None
+            if self.no_torsion
+            else torch.from_numpy(-torsion_updates).float()
+        )
+
         return data

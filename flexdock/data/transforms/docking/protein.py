@@ -146,7 +146,8 @@ class ProteinTransform:
         calpha_atoms_t = calpha_atoms_mu_t + sigma_t * torch.randn_like(
             calpha_atoms_mu_t
         )
-        data.bb_tr_drift = (calpha_holo - calpha_atoms_t) / (1 - t_bb_tr)
+        data.bb_tr_reg_target = calpha_holo - calpha_atoms_t
+        data.bb_tr_drift = data.bb_tr_reg_target / (1 - t_bb_tr)
 
         # Compute mu_t and sigma_t for bridge
         bb_rot_delta_mu_t = so3.exp_map_at_point(
@@ -162,12 +163,12 @@ class ProteinTransform:
 
         # Using definition of the drift as provided in Riemannian Flow Matching
         # Our target distribution as at t=1
-        data.bb_rot_drift = so3.log_map_at_point(
+        data.bb_rot_reg_target = so3.log_map_at_point(
             point=bb_rot_delta_holo, base_point=bb_rot_delta_t
-        ) / (1 - t_bb_rot)
-
-        if not torch.is_tensor(data.bb_rot_drift):
-            data.bb_rot_drift = torch.tensor(data.bb_rot_drift)
+        )
+        if not torch.is_tensor(data.bb_rot_reg_target):
+            data.bb_rot_reg_target = torch.tensor(data.bb_rot_reg_target)
+        data.bb_rot_drift = data.bb_rot_reg_target / (1 - t_bb_rot)
 
         # Since we apply updates to data['atom'].pos, we need R_holo.T * R_t
         rot_holo_to_t = Rotation.from_rotvec(
@@ -243,9 +244,12 @@ class ProteinTransform:
             mu=sc_tor_delta_mu_t, sigma=sigma_t
         )
 
-        data.sidechain_tor_score = torus.log_map_at_point(
+        data.sidechain_tor_reg_target = torus.log_map_at_point(
             point=sc_tor_delta_holo, base_point=sc_tor_delta_t
-        ) / (1 - t_sc_tor)
+        )
+        data.sidechain_tor_score = (
+            data.sidechain_tor_reg_target / (1 - t_sc_tor)
+        )
 
         # find the right normalization factor, note none is used in the model currently
         # TODO
